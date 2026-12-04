@@ -1,0 +1,59 @@
+import { Router } from "express";
+import { isAuthenticated, requireAdmin, requireMaker } from "../middleware/auth.middleware";
+import * as controller from "../controllers/admin.controller";
+import { limits } from "../middleware/security.middleware";
+// 과목 주인의 쓰기 — 기능별 엔드포인트. 주인 = 관리자 또는 만들기 승인된 친구(🪄 v2 2026-11-15, 승인 대상을 만들기로 2026-11-23).
+// 서비스가 "내 과목인가"(requireOwn)를 다시 확인한다. 주소는 예전 그대로 /api/admin (화면 통로를 바꾸지 않게)
+const router = Router();
+router.use(isAuthenticated, requireMaker);
+
+router.get("/subjects/all", requireAdmin, controller.listAllSubjects); // 🛠 누가 어떤 과목을 갖고 있나 (비공개 포함)
+router.post("/subjects", controller.createSubject);
+router.put("/subjects/order", controller.reorderSubjects);
+router.patch("/subjects/:id", controller.updateSubject); // 과목 정보 · 공개(published)
+router.delete("/subjects/:id", controller.deleteSubject);
+
+router.post("/subjects/:id/exams", controller.saveChild("exams"));
+router.delete("/exams/:id", controller.deleteChild("exams"));
+router.post("/subjects/:id/class-events", controller.saveChild("class-events"));
+router.delete("/class-events/:id", controller.deleteChild("class-events"));
+router.post("/subjects/:id/lectures", controller.saveChild("lectures"));
+router.delete("/lectures/:id", controller.deleteChild("lectures"));
+
+router.put("/subjects/:id/nodes/order", controller.reorderNodes); // 목차 순서 (같은 부모 아래 형제 전부)
+router.patch("/nodes/:id", controller.renameNode);
+router.delete("/nodes/:id", controller.deleteNode);
+router.post("/nodes/:id/postits", controller.createPostit);
+router.get("/blocks/:id/revisions", controller.listRevisions);
+router.post("/blocks/:id/revisions", controller.saveRevision);
+router.delete("/blocks/:id", controller.deleteBlock);
+router.post("/quizzes/:id/retire", controller.retireQuiz);
+// 내 과목 문제의 공유 신청 검토·🚩 신고 처리 — 만든 사람(서비스가 내 과목만 고른다, 2026-11-16 역할 정리)
+router.get("/quiz-requests", controller.listQuizRequests);
+router.post("/quizzes/:id/review", controller.reviewQuiz);
+// 🚩 신고된 문제
+router.get("/quiz-reports", controller.listQuizReports);
+router.post("/quiz-reports/:id/resolve", controller.resolveQuizReport);
+// 👁 이 사람으로 보기 — 그 사람의 스냅숏·펜·포스트잇을 읽기만 (내 과목)
+router.get("/users/:userId/subjects/:subjectId/snapshot", requireAdmin, controller.snapshotAs);
+router.get("/users/:userId/subjects/:subjectId/marks", requireAdmin, controller.marksAs);
+router.get("/users/:userId/subjects/:subjectId/notes", requireAdmin, controller.notesAs);
+router.get("/users/:userId/subjects/:subjectId/edits", requireAdmin, controller.editsAs);
+
+router.get("/subjects/:id/workbench", controller.getWorkbench); // 🪄 만들기 작업대
+router.put("/subjects/:id/workbench", controller.saveWorkbench);
+router.post("/subjects/:id/apply", controller.applyPlan);
+router.get("/subjects/:id/apply-jobs", controller.listApplyJobs);
+router.post("/apply-jobs/:id/undo", controller.undoApplyJob);
+
+router.post("/subjects/:id/materials/upload-urls", limits.upload, controller.materialUploadUrls);
+router.post("/subjects/:id/materials", controller.createMaterial);
+router.get("/materials/:id/pages", controller.materialPages);
+router.patch("/materials/:id", controller.updateMaterial);
+router.delete("/materials/:id", controller.deleteMaterial);
+router.post("/subjects/:id/assets/upload-url", limits.upload, controller.assetUploadUrl);
+router.post("/subjects/:id/assets", controller.createAsset);
+router.post("/assets/:id/fill-url", limits.upload, controller.assetFillUrl);
+router.post("/assets/:id/filled", controller.assetFilled);
+router.post("/subjects/:id/files/remove", controller.removeSubjectFiles);
+export default router;

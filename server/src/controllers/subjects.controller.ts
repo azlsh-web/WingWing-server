@@ -1,0 +1,92 @@
+import asyncHandler from "../utils/asyncHandler";
+import * as subjects from "../services/subjects.service";
+import * as records from "../services/records.service";
+import * as mine from "../services/my-quizzes.service";
+
+// 열람
+export const list = asyncHandler(async (req, res) => {
+  res.json({ data: await subjects.listSubjects(req.auth!) });
+});
+export const calendars = asyncHandler(async (req, res) => {
+  res.json({ data: await subjects.listCalendars(req.auth!) });
+});
+export const snapshot = asyncHandler(async (req, res) => {
+  res.json({ data: await subjects.getSnapshot(req.params.id, req.auth!) });
+});
+export const signedUrl = asyncHandler(async (req, res) => {
+  res.json({ data: { url: await subjects.signedUrl(req.params.id, req.body, req.auth!) } });
+});
+export const signedUrls = asyncHandler(async (req, res) => {
+  res.json({ data: { urls: await subjects.signedUrls(req.params.id, req.body, req.auth!) } });
+});
+
+// 자기 기록
+export const listMarks = asyncHandler(async (req, res) => {
+  res.json({ data: await records.listMarks(req.params.id, req.auth!) });
+});
+export const addMark = asyncHandler(async (req, res) => {
+  res.status(201).json({ data: await records.addMark(req.params.id, req.body, req.auth!) });
+});
+export const listTextEdits = asyncHandler(async (req, res) => {
+  res.json({ data: await records.listTextEdits(req.params.id, req.auth!) });
+});
+export const saveTextEdit = asyncHandler(async (req, res) => {
+  res.json({ data: await records.saveTextEdit(req.params.id, req.body, req.auth!) });
+});
+export const listTextEditVersions = asyncHandler(async (req, res) => {
+  res.json({ data: await records.listTextEditVersions(req.params.id, req.query, req.auth!) });
+});
+export const deleteTextEdit = asyncHandler(async (req, res) => {
+  await records.deleteTextEdit(req.params.id, req.body, req.auth!);
+  res.status(204).send();
+});
+export const deleteMarks = asyncHandler(async (req, res) => {
+  await records.deleteMarks(req.body, req.auth!);
+  res.status(204).send();
+});
+export const addAttempt = asyncHandler(async (req, res) => {
+  res.status(201).json({ data: await records.addAttempt(req.body, req.auth!) });
+});
+export const saveQuizState = asyncHandler(async (req, res) => {
+  res.json({ data: await records.saveQuizState(req.params.quizId, req.body, req.auth!) });
+});
+export const saveQuizMemo = asyncHandler(async (req, res) => {
+  res.json({ data: await records.saveQuizMemo(req.params.id, req.body, req.auth!) });
+});
+export const deleteQuizMemo = asyncHandler(async (req, res) => {
+  await records.deleteQuizMemo(req.params.id, req.auth!);
+  res.status(204).send();
+});
+export const listNotes = asyncHandler(async (req, res) => {
+  res.json({ data: await records.listNotes(req.params.id, req.auth!) });
+});
+export const createNote = asyncHandler(async (req, res) => {
+  res.status(201).json({ data: await records.createNote(req.params.id, req.body, req.auth!) });
+});
+export const noteUploadUrl = asyncHandler(async (req, res) => {
+  res.json({ data: await records.noteUploadUrl(req.params.id, req.auth!) });
+});
+export const updateNote = asyncHandler(async (req, res) => {
+  res.json({ data: await records.updateNote(req.params.id, req.body, req.auth!) });
+});
+export const deleteNote = asyncHandler(async (req, res) => {
+  await records.deleteNote(req.params.id, req.auth!);
+  res.status(204).send();
+});
+
+// 내가 만드는 문제
+export const addMyQuizzes = asyncHandler(async (req, res) => {
+  res.status(201).json({ data: await mine.addMyQuizzes(req.params.id, req.body, req.auth!) });
+});
+export const setMyQuizShare = asyncHandler(async (req, res) => {
+  await mine.setShare(req.params.quizId, req.body, req.auth!);
+  res.status(204).send();
+});
+export const retireMyQuiz = asyncHandler(async (req, res) => {
+  await mine.retireMine(req.params.quizId, req.auth!);
+  res.status(204).send();
+});
+export const reportQuiz = asyncHandler(async (req, res) => {
+  await mine.report(req.params.quizId, req.body, req.auth!);
+  res.status(204).send();
+});

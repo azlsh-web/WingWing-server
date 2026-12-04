@@ -1,0 +1,388 @@
+jest.mock("../src/config/supabase", () => ({
+  ...jest.requireActual("../src/config/supabase"),
+  getSupabase: jest.fn(),
+}));
+// 올라간 파일 검사는 tests/upload-policy.test.ts가 따로 본다 — 여기서는 "불렀는지"만
+jest.mock("../src/utils/uploadPolicy", () => ({ ...jest.requireActual("../src/utils/uploadPolicy"), verifyUploaded: jest.fn(async () => undefined) }));
+import { verifyUploaded } from "../src/utils/uploadPolicy";
+import { getSupabase } from "../src/config/supabase";
+import * as access from "../src/services/access.service";
+import * as accessRequests from "../src/services/access-requests.service";
+import * as content from "../src/services/content.service";
+import * as files from "../src/services/files.service";
+import * as records from "../src/services/records.service";
+import * as subjects from "../src/services/subjects.service";
+import * as workbench from "../src/services/workbench.service";
+import type { AppUser } from "../src/types/auth.types";
+
+const ADMIN = "11111111-1111-4111-8111-111111111111";
+const USER = "22222222-2222-4222-8222-222222222222";
+const OTHER = "44444444-4444-4444-8444-444444444444";
+const PUB = "33333333-3333-4333-8333-333333333333";
+const PRIV = "55555555-5555-4555-8555-555555555555";
+const ALIEN = "66666666-6666-4666-8666-666666666666";
+const QUIZ = "77777777-7777-4777-8777-777777777777";
+const PUB_QUIZ = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const PUB_QUIZ2 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const SOLVE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const FRIEND = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"; // 친구(viewer)가 만든 비공개 과목
+
+const user = (id: string, userType: "user" | "admin", canView: boolean, canMake = canView): AppUser => ({
+  id, email: `${id.slice(0, 4)}@ajou.ac.kr`, name: "이름", nickname: null, avatar: "", prefs: {}, provider: "email", userType, isActive: true,
+  canView: userType === "admin" || canView, canMake: userType === "admin" || (canView && canMake), createdAt: "", updatedAt: "",
+});
+const admin = user(ADMIN, "admin", true);
+const viewer = user(USER, "user", true);
+const stranger = user(USER, "user", false);
+const reader = user(USER, "user", true, false); // 아주대 열람자, 만들기 승인 전
+
+/** 아주 작은 메모리 Supabase 대역 — eq·in 거르기와 insert·update·delete·rpc만 */
+type Row = Record<string, unknown>;
+let tables: Record<string, Row[]>;
+let rpcCalls: { fn: string; args: Row }[];
+let rpcResult: unknown;
+let removed: string[] = [];
+function fakeClient() {
+  const from = (table: string) => {
+    let rows = () => (tables[table] ??= []);
+    const filters: ((r: Row) => boolean)[] = [];
+    let action: "select" | "insert" | "update" | "delete" | "upsert" = "select";
+    let payload: Row | Row[] = {};
+    const run = () => {
+      const match = (r: Row) => filters.every((f) => f(r));
+      if (action === "insert" || action === "upsert") {
+        const list = (Array.isArray(payload) ? payload : [payload]).map((r) => ({ id: r.id ?? `id-${rows().length + 1}`, ...r }));
+        rows().push(...list);
+        return list;
+      }
+      if (action === "update") return rows().filter(match).map((r) => Object.assign(r, payload));
+      if (action === "delete") {
+        const kept = rows().filter((r) => !match(r));
+        const gone = rows().filter(match);
+        tables[table] = kept;
+        rows = () => tables[table]!;
+        return gone;
+      }
+      return rows().filter(match);
+    };
+    const q = {
+      select: () => q,
+      insert: (p: Row | Row[]) => ((action = "insert"), (payload = p), q),
+      upsert: (p: Row | Row[]) => ((action = "upsert"), (payload = p), q),
+      update: (p: Row) => ((action = "update"), (payload = p), q),
+      delete: () => ((action = "delete"), q),
+      eq: (c: string, v: unknown) => (filters.push((r) => r[c] === v), q),
+      in: (c: string, v: unknown[]) => (filters.push((r) => v.includes(r[c])), q),
+      is: (c: string, v: unknown) => (filters.push((r) => (r[c] ?? null) === v), q),
+      // "a.eq.x,b.eq.true" 꼴만
+      or: (expr: string) => (filters.push((r) => expr.split(",").some((part) => { const [c, , v] = part.split("."); return String(r[c!]) === v; })), q),
+      order: () => q,
+      limit: () => q,
+      maybeSingle: async () => ({ data: run()[0] ?? null, error: null }),
+      single: async () => ({ data: run()[0] ?? null, error: null }),
+      then: (resolve: (v: { data: Row[]; error: null }) => void) => resolve({ data: run(), error: null }),
+    };
+    return q;
+  };
+  return {
+    from,
+    rpc: async (fn: string, args: Row) => (rpcCalls.push({ fn, args }), { data: rpcResult, error: null }),
+    storage: { from: () => ({
+      createSignedUploadUrl: async (path: string) => ({ data: { path, token: `t:${path}` }, error: null }),
+      createSignedUrl: async (path: string) => ({ data: { signedUrl: `signed:${path}` }, error: null }),
+      createSignedUrls: async (paths: string[]) => ({ data: paths.map((path) => ({ path, signedUrl: `signed:${path}`, error: null })), error: null }),
+      remove: async (paths: string[]) => (removed.push(...paths), { error: null }),
+    }) },
+  };
+}
+beforeEach(() => {
+  tables = {
+    subjects: [
+      { id: PUB, owner_id: ADMIN, published: true, pen_enabled: true },
+      { id: PRIV, owner_id: ADMIN, published: false },
+      { id: ALIEN, owner_id: OTHER, published: true },
+      { id: FRIEND, owner_id: USER, published: false },
+    ],
+    nodes: [{ id: "n1", subject_id: PUB }],
+    // node = select("kind, node:nodes(subject_id)")로 이어 붙인 것 (가짜 DB는 이어 붙이기를 몰라 미리 넣어 둔다)
+    content_blocks: [
+      { id: "b1", node_id: "n1" },
+      { id: "88888888-8888-4888-8888-888888888888", node_id: "n1", kind: "concept", node: { subject_id: PUB } },
+      { id: "77777777-7777-4777-8777-777777777777", node_id: "n1", kind: "supplement", node: { subject_id: PUB } },
+    ],
+    quizzes: [{ id: QUIZ, subject_id: PRIV }],
+  };
+  rpcCalls = [];
+  rpcResult = null;
+  removed = [];
+  jest.mocked(getSupabase).mockReturnValue(fakeClient() as unknown as ReturnType<typeof getSupabase>);
+});
+
+describe("과목 접근 (access.service)", () => {
+  test("읽기: 주인이거나 공개+열람 권한", () => {
+    expect(access.canRead(viewer, { id: PUB, owner_id: ADMIN, published: true })).toBe(true);
+    expect(access.canRead(stranger, { id: PUB, owner_id: ADMIN, published: true })).toBe(false);
+    expect(access.canRead(viewer, { id: PRIV, owner_id: ADMIN, published: false })).toBe(false);
+    expect(access.canRead(admin, { id: PRIV, owner_id: ADMIN, published: false })).toBe(true);
+  });
+  test("고치기: 주인이고 만들기 승인됨(관리자 또는 친구). 남의 과목은 관리자도 404", async () => {
+    await expect(access.requireOwn(admin, PUB)).resolves.toMatchObject({ id: PUB });
+    await expect(access.requireOwn(admin, ALIEN)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(access.requireOwn(admin, FRIEND)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(access.requireOwn(viewer, PUB)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(access.requireOwn(viewer, FRIEND)).resolves.toMatchObject({ id: FRIEND });
+    // 승인이 없으면(신청 전·취소) 자기 과목이어도 못 고친다
+    await expect(access.requireOwn(stranger, FRIEND)).rejects.toMatchObject({ statusCode: 404 });
+    // 열람만 되는 사람(만들기 승인 전)도 자기 과목을 못 고친다 — 읽기는 된다
+    await expect(access.requireOwn(reader, FRIEND)).rejects.toMatchObject({ statusCode: 404 });
+    expect(access.canRead(reader, { id: FRIEND, owner_id: USER, published: false })).toBe(true);
+  });
+  test("목록: 내 과목(비공개 포함) 먼저 + 남이 공개한 과목. 친구의 비공개 과목은 관리자에게도 안 보인다", async () => {
+    const ids = (await subjects.listSubjects(viewer)).map((r) => r.id);
+    expect(ids[0]).toBe(FRIEND);
+    expect(new Set(ids)).toEqual(new Set([FRIEND, PUB, ALIEN]));
+    const adminIds = (await subjects.listSubjects(admin)).map((r) => r.id);
+    expect(adminIds).not.toContain(FRIEND);
+    expect(adminIds.slice(0, 2).sort()).toEqual([PUB, PRIV].sort());
+  });
+  test("공개: 주인이 켜고, 관리자는 남의 과목을 내리기(잠금)·잠금 풀기만", async () => {
+    await expect(content.updateSubject(FRIEND, { published: true }, viewer)).resolves.toMatchObject({ published: true });
+    await expect(content.updateSubject(FRIEND, { name: "바꿈" }, admin)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(content.updateSubject(FRIEND, { published: false }, admin)).resolves.toMatchObject({ published: false, publish_locked: true });
+    await expect(content.updateSubject(FRIEND, { published: true }, viewer)).rejects.toMatchObject({ statusCode: 403 });
+    // 주인은 잠금 칸을 직접 못 바꾼다(서버 칸)
+    await content.updateSubject(FRIEND, { publish_locked: false, name: "생명" }, viewer);
+    expect(tables.subjects!.find((r) => r.id === FRIEND)).toMatchObject({ publish_locked: true, name: "생명" });
+    await content.updateSubject(FRIEND, { publish_locked: false }, admin);
+    await expect(content.updateSubject(FRIEND, { published: true }, viewer)).resolves.toMatchObject({ published: true });
+  });
+  test("블록은 목차를 거쳐 과목을 찾는다", async () => {
+    await expect(access.subjectOf("content_blocks", "b1")).resolves.toBe(PUB);
+  });
+});
+
+describe("목차 순서", () => {
+  const A = "aaaaaaaa-0000-4000-8000-000000000001", B = "aaaaaaaa-0000-4000-8000-000000000002", C = "aaaaaaaa-0000-4000-8000-000000000003";
+  const K = "aaaaaaaa-0000-4000-8000-000000000004";
+  beforeEach(() => {
+    tables.nodes = [
+      { id: A, subject_id: PUB, parent_id: null, position: "a0" },
+      { id: B, subject_id: PUB, parent_id: null, position: "a0" }, // 같은 위치값(실제로 있던 일)도 새 순서로 풀린다
+      { id: C, subject_id: PUB, parent_id: null, position: "a1" },
+      { id: K, subject_id: PUB, parent_id: A, position: "a0" },
+    ];
+  });
+  test("형제 전부를 받은 순서대로 a0·a1·a2", async () => {
+    await content.reorderNodes(PUB, { parent_id: null, ids: [C, A, B] }, admin);
+    const pos = Object.fromEntries(tables.nodes!.map((n) => [n.id, n.position]));
+    expect([pos[C], pos[A], pos[B]]).toEqual(["a0", "a1", "a2"]);
+    expect(pos[K]).toBe("a0"); // 다른 부모는 그대로
+  });
+  test("형제가 빠지거나 남의 노드·다른 부모 노드가 섞이면 400, 남의 과목은 404", async () => {
+    await expect(content.reorderNodes(PUB, { parent_id: null, ids: [C, A] }, admin)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(content.reorderNodes(PUB, { parent_id: null, ids: [C, A, K] }, admin)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(content.reorderNodes(PUB, { parent_id: null, ids: [C, A, A] }, admin)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(content.reorderNodes(PUB, { parent_id: null, ids: ["x"] }, admin)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(content.reorderNodes(ALIEN, { parent_id: null, ids: [] }, admin)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(content.reorderNodes(PUB, { parent_id: null, ids: [C, A, B] }, viewer)).rejects.toMatchObject({ statusCode: 404 });
+  });
+  test("순서 키는 fractional-indexing 정수 키", () => {
+    expect(content.orderKey(0)).toBe("a0");
+    expect(content.orderKey(61)).toBe("az");
+    expect(content.orderKey(62)).toBe("b10");
+    expect(content.orderKey(63) > content.orderKey(62)).toBe(true);
+  });
+});
+
+describe("🪄 만들기 작업대", () => {
+  test("주인만 읽고 쓴다, 마지막으로 읽은 뒤 바뀌었으면 409", async () => {
+    await expect(workbench.getWorkbench(FRIEND, viewer)).resolves.toEqual({ data: {}, updatedAt: null });
+    await expect(workbench.getWorkbench(FRIEND, admin)).rejects.toMatchObject({ statusCode: 404 });
+    const { updatedAt } = await workbench.saveWorkbench(FRIEND, { data: { processed: { chapters: [] } }, base: null }, viewer);
+    const got = await workbench.getWorkbench(FRIEND, viewer);
+    expect(got.data).toEqual({ processed: { chapters: [] } });
+    await expect(workbench.saveWorkbench(FRIEND, { data: {}, base: null }, viewer)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(workbench.saveWorkbench(FRIEND, { data: {}, base: updatedAt.replace("Z", "+00:00") }, viewer)).resolves.toHaveProperty("updatedAt");
+    await expect(workbench.saveWorkbench(PUB, { data: {} }, viewer)).rejects.toMatchObject({ statusCode: 404 });
+  });
+});
+
+describe("열람 신청", () => {
+  test("신청자 칸은 검증한 사용자로, 이미 볼 수 있으면 409", async () => {
+    const made = await accessRequests.createAccessRequest({ message: " 보고 싶어요 ", requesterId: OTHER }, stranger);
+    expect(made).toMatchObject({ requesterId: USER, message: "보고 싶어요", status: "pending" });
+    await expect(accessRequests.createAccessRequest({}, viewer)).rejects.toMatchObject({ statusCode: 409 });
+  });
+  test("거절은 status=rejected만, 대기 중이 아니면 409", async () => {
+    tables.access_requests = [{ id: 1, status: "approved" }];
+    await expect(accessRequests.rejectAccessRequest("1", { status: "approved" }, admin)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(accessRequests.rejectAccessRequest("1", { status: "rejected" }, admin)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(accessRequests.rejectAccessRequest("x", { status: "rejected" }, admin)).rejects.toMatchObject({ statusCode: 400 });
+  });
+  test("승인은 DB 함수 하나 (검토자 = 요청한 관리자)", async () => {
+    rpcResult = [{ user_id: USER, source_request_id: 1, granted_by: ADMIN, created_at: "t" }];
+    await expect(accessRequests.approveAccessRequest("1", admin)).resolves.toMatchObject({ userId: USER, sourceRequestId: 1 });
+    expect(rpcCalls).toEqual([{ fn: "approve_wingwing_access_request", args: { p_request_id: 1, p_reviewer_id: ADMIN } }]);
+  });
+});
+
+describe("자기 기록", () => {
+  test("본문의 user_id는 버리고 검증한 사용자로 저장", async () => {
+    const mark = await records.addMark(PUB, { block_id: "88888888-8888-4888-8888-888888888888", quote: "세포", occurrence: 0, style: "highlight", color: "yellow", user_id: OTHER }, viewer);
+    expect(mark).toMatchObject({ user_id: USER, subject_id: PUB });
+  });
+  test("펜: 펫쌤 설명·문제 글에도 쓰고(그 과목 것만), 친구는 관리자가 펜을 켠 과목에서만", async () => {
+    const mark = { quote: "세포", occurrence: 0, style: "highlight", color: "yellow" };
+    await expect(records.addMark(PUB, { ...mark, block_id: "77777777-7777-4777-8777-777777777777" }, viewer)).resolves.toMatchObject({ user_id: USER });
+    tables.quizzes!.push({ id: PUB_QUIZ, subject_id: PUB });
+    await expect(records.addMark(PUB, { ...mark, quiz_id: PUB_QUIZ, quiz_part: "c2" }, viewer)).resolves.toMatchObject({ quiz_id: PUB_QUIZ, quiz_part: "c2" });
+    await expect(records.addMark(PUB, { ...mark, quiz_id: PUB_QUIZ, quiz_part: "z9" }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(records.addMark(PUB, { ...mark, quiz_id: QUIZ, quiz_part: "q" }, viewer)).rejects.toMatchObject({ statusCode: 404 }); // 다른 과목 문제
+    tables.subjects![0]!.pen_enabled = false;
+    access.clearSubjectAccess(PUB); // 서버에서 과목 정보를 고치면 하는 일 (content.updateSubject)
+    await expect(records.addMark(PUB, { ...mark, block_id: "88888888-8888-4888-8888-888888888888" }, viewer)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(records.addMark(PUB, { ...mark, block_id: "88888888-8888-4888-8888-888888888888" }, admin)).resolves.toMatchObject({ user_id: ADMIN });
+  });
+  test("내 화면 글: 그 과목 블록·노드만, 다시 저장하면 덮어쓰고, 원래대로는 내 것만 지운다", async () => {
+    tables.user_text_edits = [];
+    tables.nodes![0]!.id = "66666666-6666-4666-8666-666666666666";
+    const block = "88888888-8888-4888-8888-888888888888";
+    await expect(records.saveTextEdit(PUB, { block_id: block, text: "내 개념", user_id: OTHER }, viewer)).resolves.toMatchObject({ user_id: USER, block_id: block, text: "내 개념" });
+    await records.saveTextEdit(PUB, { block_id: block, text: "또 고침" }, viewer);
+    expect(tables.user_text_edits.filter((e) => e.block_id === block)).toHaveLength(1);
+    expect(tables.user_text_edits[0]).toMatchObject({ text: "또 고침" });
+    await expect(records.saveTextEdit(PUB, { node_id: "66666666-6666-4666-8666-666666666666", text: "  " }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(records.saveTextEdit(PRIV, { block_id: block, text: "x" }, viewer)).rejects.toMatchObject({ statusCode: 404 }); // 못 읽는 과목
+    await records.deleteTextEdit(PUB, { block_id: block }, viewer);
+    expect(tables.user_text_edits).toHaveLength(0);
+  });
+  test("🕘 내 버전: 그 자리의 내 것만, 못 읽는 과목은 404, 자리 없이는 400", async () => {
+    const block = "88888888-8888-4888-8888-888888888888";
+    tables.user_text_edit_versions = [
+      { id: "v1", user_id: USER, subject_id: PUB, block_id: block, text: "내 것", created_at: "2026-12-02T01:00:00Z" },
+      { id: "v2", user_id: OTHER, subject_id: PUB, block_id: block, text: "남의 것", created_at: "2026-12-02T02:00:00Z" },
+    ];
+    const rows = await records.listTextEditVersions(PUB, { block_id: block, user_id: OTHER }, viewer);
+    expect(rows.map((r) => r.text)).toEqual(["내 것"]);
+    await expect(records.listTextEditVersions(PRIV, { block_id: block }, viewer)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(records.listTextEditVersions(PUB, {}, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(records.listTextEditVersions(PUB, { block_id: "x' or 1=1" }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+  });
+  test("비공개 과목의 문제에는 풀이를 못 남긴다", async () => {
+    await expect(records.addAttempt({ quiz_id: QUIZ, solve_id: SOLVE, selected_choice: 1, is_correct: true, content_hash: "h" }, viewer)).rejects.toMatchObject({ statusCode: 404 });
+  });
+  test("풀이: solve_id는 UUID 필수, peeked는 없으면 false, user_id는 토큰으로", async () => {
+    tables.quizzes!.push({ id: PUB_QUIZ, subject_id: PUB });
+    const base = { quiz_id: PUB_QUIZ, selected_choice: 1, is_correct: false, content_hash: "h" };
+    await expect(records.addAttempt(base, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(records.addAttempt({ ...base, solve_id: "s1" }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(records.addAttempt({ ...base, solve_id: SOLVE, peeked: "yes" }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    const first = await records.addAttempt({ ...base, solve_id: SOLVE, user_id: OTHER }, viewer);
+    expect(first).toMatchObject({ solve_id: SOLVE, peeked: false, user_id: USER, is_correct: false });
+    // 틀리고 다시 고른 것 — 같은 풀이에 한 줄 더
+    const again = await records.addAttempt({ ...base, solve_id: SOLVE, selected_choice: 0, is_correct: true, peeked: true }, viewer);
+    expect(again).toMatchObject({ solve_id: SOLVE, peeked: true, is_correct: true });
+    expect(tables.quiz_attempts!.filter((r) => r.solve_id === SOLVE)).toHaveLength(2);
+  });
+  test("풀이: 남의 풀이·다른 문제의 solve_id에는 줄을 못 붙인다", async () => {
+    tables.quizzes!.push({ id: PUB_QUIZ, subject_id: PUB }, { id: PUB_QUIZ2, subject_id: PUB });
+    tables.quiz_attempts = [{ id: "a1", solve_id: SOLVE, user_id: ADMIN, quiz_id: PUB_QUIZ }];
+    const base = { solve_id: SOLVE, selected_choice: 1, is_correct: true, content_hash: "h" };
+    await expect(records.addAttempt({ ...base, quiz_id: PUB_QUIZ }, viewer)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(records.addAttempt({ ...base, quiz_id: PUB_QUIZ2 }, admin)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(records.addAttempt({ ...base, quiz_id: PUB_QUIZ }, admin)).resolves.toMatchObject({ solve_id: SOLVE });
+  });
+  test("포스트잇 그림: 내 폴더에만 올리고, 남의 경로는 못 붙이고, 뺀 그림·지운 메모의 파일은 지운다", async () => {
+    const mine = `${PUB}/notes/${USER}/`;
+    const up = await records.noteUploadUrl(PUB, viewer);
+    expect(up.path.startsWith(mine)).toBe(true);
+    await expect(records.createNote(PUB, { markdown: "", media_paths: [`${PUB}/notes/${ADMIN}/x`] }, viewer)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(records.createNote(PUB, { markdown: "", media_paths: [`${PUB}/some-asset`] }, viewer)).rejects.toMatchObject({ statusCode: 403 });
+    await expect(records.createNote(PUB, { markdown: "", media_paths: Array.from({ length: 11 }, (_, i) => `${mine}${i}`) }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    tables.user_notes = [{ id: "99999999-9999-4999-8999-999999999999", user_id: USER, subject_id: PUB, markdown: "a", media_paths: [`${mine}a`, `${mine}b`] }];
+    const saved = await records.updateNote("99999999-9999-4999-8999-999999999999", { media_paths: [`${mine}a`] }, viewer);
+    expect(saved).toMatchObject({ markdown: "a", media_paths: [`${mine}a`] });
+    expect(removed).toEqual([`${mine}b`]);
+    await records.deleteNote("99999999-9999-4999-8999-999999999999", viewer);
+    expect(removed).toEqual([`${mine}b`, `${mine}a`]);
+  });
+  test("포스트잇 그림 받기: 본인과 과목 관리자만", async () => {
+    const path = `${PUB}/notes/${USER}/a`;
+    await expect(subjects.signedUrl(PUB, { path }, viewer)).resolves.toBe(`signed:${path}`);
+    await expect(subjects.signedUrl(PUB, { path }, admin)).resolves.toBe(`signed:${path}`);
+    await expect(subjects.signedUrl(PUB, { path: `${PUB}/notes/${ADMIN}/a` }, viewer)).rejects.toMatchObject({ statusCode: 403 });
+  });
+  test("그림 여러 장 한 번에: 볼 수 없는 경로(남의 포스트잇 · 다른 과목)는 빠진다", async () => {
+    const mine = `${PUB}/fig1`, note = `${PUB}/notes/${USER}/a`, other = `${PUB}/notes/${ADMIN}/a`, outside = `x/${PUB}/fig1`;
+    await expect(subjects.signedUrls(PUB, { paths: [mine, note, other, outside] }, viewer))
+      .resolves.toEqual({ [mine]: `signed:${mine}`, [note]: `signed:${note}` });
+    await expect(subjects.signedUrls(PUB, { paths: "x" }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+  });
+  test("포스트잇 색: 4가지만, 색만 바꿔도 된다", async () => {
+    tables.user_notes = [{ id: "99999999-9999-4999-8999-999999999999", user_id: USER, subject_id: PUB, markdown: "a" }];
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { color: "pink" }, viewer)).resolves.toMatchObject({ markdown: "a", color: "pink" });
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { color: "red" }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(records.createNote(PUB, { markdown: "b", color: "blue" }, viewer)).resolves.toMatchObject({ color: "blue" });
+  });
+  test("포스트잇 자리: 단원 ID와 비율만, 자리만 바꿔도 된다", async () => {
+    tables.user_notes = [{ id: "99999999-9999-4999-8999-999999999999", user_id: USER, subject_id: PUB, markdown: "a" }];
+    const place = { node: "11111111-1111-4111-8111-111111111111", x: -0.12345678, y: 0.5, block: "22222222-2222-4222-8222-222222222222", by: 1.2, extra: "버림" };
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { place }, viewer))
+      .resolves.toMatchObject({ markdown: "a", place: { node: place.node, x: -0.123457, y: 0.5, block: place.block, by: 1.2 } });
+    expect((tables.user_notes[0] as { place: object }).place).not.toHaveProperty("extra");
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { place: { ...place, x: 1e9 } }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { place: { ...place, node: "x" } }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    // 손으로 늘린 종이 크기: 정수 px로, 터무니없는 값은 거절. 안 보내면 자동(칸이 없다)
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { place: { ...place, w: 420.4, h: 200 } }, viewer)).resolves.toMatchObject({ place: { w: 420, h: 200 } });
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { place: { ...place, w: 1e9 } }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    await records.updateNote("99999999-9999-4999-8999-999999999999", { place }, viewer);
+    expect((tables.user_notes[0] as { place: object }).place).not.toHaveProperty("w");
+    await expect(records.createNote(PUB, { markdown: "b", place: { node: place.node, x: 0.1, y: 0.2 } }, viewer)).resolves.toMatchObject({ place: { node: place.node, x: 0.1, y: 0.2 } });
+  });
+  test("연습장: 같은 id는 덮어쓰고 user_id는 토큰의 사람, 빈 글 · 남의 과목은 거절, 남의 것은 못 지운다", async () => {
+    tables.quizzes!.push({ id: PUB_QUIZ, subject_id: PUB });
+    const memo = "99999999-9999-4999-8999-999999999998", theirs = "99999999-9999-4999-8999-999999999997";
+    await expect(records.saveQuizMemo(memo, { quiz_id: PUB_QUIZ, text: "a", user_id: OTHER }, viewer)).resolves.toMatchObject({ id: memo, user_id: USER, text: "a" });
+    await expect(records.saveQuizMemo(memo, { quiz_id: PUB_QUIZ, text: "b" }, viewer)).resolves.toMatchObject({ text: "b" });
+    expect(tables.quiz_memos).toHaveLength(1);
+    await expect(records.saveQuizMemo(memo, { quiz_id: PUB_QUIZ, text: "  " }, viewer)).rejects.toMatchObject({ statusCode: 400 });
+    tables.quiz_memos!.push({ id: theirs, user_id: ADMIN, quiz_id: PUB_QUIZ, text: "남의 것" });
+    await records.deleteQuizMemo(theirs, viewer);
+    expect(tables.quiz_memos).toHaveLength(2);
+    await records.deleteQuizMemo(memo, viewer);
+    expect(tables.quiz_memos!.map((r) => r.id)).toEqual([theirs]);
+  });
+  test("남의 포스트잇은 못 고친다", async () => {
+    tables.user_notes = [{ id: "99999999-9999-4999-8999-999999999999", user_id: ADMIN, markdown: "a" }];
+    await expect(records.updateNote("99999999-9999-4999-8999-999999999999", { markdown: "b" }, viewer)).rejects.toMatchObject({ statusCode: 404 });
+  });
+});
+
+describe("관리자 쓰기", () => {
+  test("과목 주인은 토큰 주인, 본문의 owner_id는 버린다. 시험도 같이", async () => {
+    const subject = await content.createSubject({ name: "오픈소스", owner_id: OTHER, exams: [{ name: "중간", subject_id: ALIEN }] }, admin);
+    expect(subject).toMatchObject({ owner_id: ADMIN, name: "오픈소스" });
+    expect(tables.exams?.[0]).toMatchObject({ name: "중간", subject_id: subject.id });
+  });
+  test("칸 이름이 아닌 키는 400", async () => {
+    await expect(content.updateSubject(PUB, { "name; drop": "x" }, admin)).rejects.toMatchObject({ statusCode: 400 });
+  });
+  test("🪄 반영은 과목이 맞아야 하고, 계획은 그대로 DB 함수에 (그 관리자로)", async () => {
+    const p = { job: { id: "j", subject_id: PUB }, nodes: [{ temp_id: "new_1", anything: { deep: true } }] };
+    await content.applyPlan(PUB, { p }, admin);
+    expect(rpcCalls[0]).toEqual({ fn: "run_as_user", args: { p_user_id: ADMIN, p_fn: "apply_plan", p_args: { p } } });
+    await expect(content.applyPlan(PUB, { p: { job: { subject_id: PRIV } } }, admin)).rejects.toMatchObject({ statusCode: 400 });
+    await expect(content.applyPlan(ALIEN, { p: { job: { subject_id: ALIEN } } }, admin)).rejects.toMatchObject({ statusCode: 404 });
+  });
+  test("자료: 조각 수만큼 업로드 주소, 원본 경로는 서버가 정한다", async () => {
+    const up = await files.materialUploadUrls(PUB, { parts: 2 }, admin);
+    expect(up.uploads.map((u) => u.path)).toEqual([`${PUB}/materials/${up.id}.1`, `${PUB}/materials/${up.id}.2`]);
+    const saved = await files.createMaterial(PUB, { id: up.id, name: "교재.pdf", has_file: true, storage_path: "evil" }, admin);
+    expect(saved).toMatchObject({ storage_path: `${PUB}/materials/${up.id}`, subject_id: PUB });
+    // 행을 넣기 전에 올라간 원본을 자료 규칙으로 검사한다
+    expect(verifyUploaded).toHaveBeenCalledWith([`${PUB}/materials/${up.id}`], "material");
+  });
+  test("남의 과목 폴더 파일은 못 지운다", async () => {
+    await expect(files.removeSubjectFiles(PUB, { paths: [`${ALIEN}/x`] }, admin)).rejects.toMatchObject({ statusCode: 403 });
+  });
+});

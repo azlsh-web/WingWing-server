@@ -1,0 +1,296 @@
+import { PGlite } from "@electric-sql/pglite";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { test, before, after } from "node:test";
+
+// 루트 supabase/migrations 전부를 실제 PostgreSQL(PGlite)에 차례로 올려 본다.
+// Supabase가 주는 auth·storage·역할은 최소한의 흉내로 만든다 — 콘텐츠 함수(apply_plan·save_revision·get_snapshot)를 확인하려는 것.
+const STUBS = `
+  create role anon; create role authenticated; create role service_role;
+  create schema auth;
+  create table auth.users (id uuid primary key, email text, raw_user_meta_data jsonb, raw_app_meta_data jsonb, is_anonymous boolean default false);
+  create function auth.uid() returns uuid language sql as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+  create function auth.jwt() returns jsonb language sql as $$ select '{}'::jsonb $$;
+  create function auth.role() returns text language sql as $$ select 'service_role' $$;
+  create schema storage;
+  create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
+  create table storage.objects (id uuid default gen_random_uuid(), bucket_id text, name text, owner uuid);
+  alter table storage.objects enable row level security;
+  create function storage.foldername(name text) returns text[] language sql as $$ select string_to_array(name, '/') $$;
+`;
+const dir = path.join(__dirname, "../../supabase/migrations");
+let db: PGlite;
+const U = "11111111-1111-1111-1111-111111111111";
+const id = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+
+before(async () => {
+  db = new PGlite();
+  await db.exec(STUBS);
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".sql")).sort()) {
+    // 풀이 기록 마이그레이션 직전에 예전 모양(solve_id 없음)의 기록을 넣어 채우기를 확인한다
+    if (f === SOLVE_MIGRATION) await seedLegacyAttempt();
+    if (f === VERSIONS_MIGRATION) await seedOldEdits();
+    // 연습장 마이그레이션 직전에 예전 한 칸 메모를 넣어 옮기기를 확인한다
+    if (f === "20261203090000_quiz_memos.sql") await db.exec(`insert into public.quiz_user_state (user_id, quiz_id, feedback_memo) values ('${L}', '${LEGACY_QUIZ}', '예전 메모')`);
+    await db.exec(readFileSync(path.join(dir, f), "utf8")).catch((e: Error) => {
+      throw new Error(`${f}: ${e.message}`);
+    });
+  }
+  await db.exec(`insert into auth.users (id, email, raw_user_meta_data) values ('${U}', 'a@a.a', '{"name":"관리자"}')`);
+  await db.exec(`update public.profiles set user_type = 'admin' where id = '${U}'`);
+  await db.exec(`select set_config('request.jwt.claim.sub', '${U}', false)`);
+});
+after(async () => db.close());
+
+const SOLVE_MIGRATION = "20261115000000_solve_records.sql";
+const L = "33333333-3333-3333-3333-333333333333"; // 예전 기록의 주인
+const [LEGACY_SUBJECT, LEGACY_UNIT, LEGACY_QUIZ, LEGACY_ATTEMPT] = [901, 902, 903, 904].map(id);
+async function seedLegacyAttempt() {
+  await db.exec(`
+    insert into auth.users (id, email, raw_user_meta_data) values ('${L}', 'l@a.a', '{"name":"예전"}');
+    insert into public.subjects (id, owner_id, name) values ('${LEGACY_SUBJECT}', '${L}', '예전 과목');
+    insert into public.nodes (id, subject_id, parent_id, position, kind, label) values ('${LEGACY_UNIT}', '${LEGACY_SUBJECT}', null, 'a0', 'unit', '1.1');
+    insert into public.quizzes (id, subject_id, node_id, format, source, question, choices, answer_index, content_hash)
+      values ('${LEGACY_QUIZ}', '${LEGACY_SUBJECT}', '${LEGACY_UNIT}', 'ox', 'ai', '예전 문제', '[]', 0, 'h');
+    insert into public.quiz_attempts (id, user_id, quiz_id, selected_choice, is_correct, content_hash)
+      values ('${LEGACY_ATTEMPT}', '${L}', '${LEGACY_QUIZ}', 1, false, 'h');
+  `);
+}
+
+const VERSIONS_MIGRATION = "20261202090000_text_edit_versions.sql";
+const [OLD_BLOCK, OLD_REV, NOW_REV] = [905, 906, 907].map(id);
+/** 내 버전 전: 주인이 공식 글을 한 번 고쳤고(리비전 둘), 내 화면 이름도 하나 고쳐 둔 과목 */
+async function seedOldEdits() {
+  await db.exec(`
+    begin;
+    insert into public.content_blocks (id, node_id, kind, position, current_revision_id) values ('${OLD_BLOCK}', '${LEGACY_UNIT}', 'concept', 'a0', '${NOW_REV}');
+    insert into public.block_revisions (id, block_id, markdown, source) values ('${OLD_REV}', '${OLD_BLOCK}', '예전 공식', 'skeleton'), ('${NOW_REV}', '${OLD_BLOCK}', '지금 공식', 'user-edit');
+    commit;
+    insert into public.user_text_edits (user_id, subject_id, node_id, text) values ('${L}', '${LEGACY_SUBJECT}', '${LEGACY_UNIT}', '내 이름');
+  `);
+}
+
+test("v2: apply_plan이 항목·펫쌤 설명·출처·문제 항목을 넣고, 고친 리비전은 출처를 이어받는다", async () => {
+  const sid = (await db.query<{ id: string }>(`insert into public.subjects (owner_id, name) values ('${U}', '생명과학') returning id`)).rows[0].id;
+  const [unit, item, itemRev, sup, supRev, mat, quiz, job] = [1, 2, 3, 4, 5, 6, 7, 8].map(id);
+  const plan = {
+    job: { id: job, subject_id: sid, request_id: "v2", action: "APPLY_TEXT", payload: {}, created_ids: {} },
+    nodes: [{ id: unit, subject_id: sid, parent_id: null, position: "a0", kind: "unit", label: "3.1 막", sources: [{ materialId: mat, from: 70, through: 75 }] }],
+    blocks: [
+      { id: item, node_id: unit, kind: "concept", position: "a0", current_revision_id: itemRev },
+      { id: sup, node_id: unit, kind: "supplement", position: "a1", current_revision_id: supRev, anchor_block_id: item, note: { style: "explain", lectureDate: "2026-11-04" } },
+    ],
+    revisions: [
+      { id: itemRev, block_id: item, markdown: "▸ 인지질 이중층", media_keys: [], source: "skeleton", sources: [{ materialId: mat, from: 72, through: 73 }] },
+      { id: supRev, block_id: sup, markdown: "비누 거품과 같은 원리", media_keys: [], source: "lecture" },
+    ],
+    quizzes: [{
+      id: quiz, subject_id: sid, node_id: unit, format: "ox", source: "ai", question: "인지질 꼬리는 소수성이다", answer_index: 0, content_hash: "h",
+      choices: [{ text: "O", explanation: "", reviewBlockId: item }, { text: "X", explanation: "꼬리는 소수성", reviewBlockId: item }],
+      block_ids: [item], covered_node_ids: [unit],
+    }],
+  };
+  await db.query(`select public.apply_plan($1::jsonb)`, [JSON.stringify(plan)]);
+  await db.query(`select public.save_revision($1, '▸ 인지질 이중층 (고침)', '{}', 'user-edit', $2)`, [item, itemRev]);
+
+  const snap = (await db.query<{ s: Record<string, Record<string, unknown>[]> }>(`select public.get_snapshot($1) as s`, [sid])).rows[0].s;
+  assert.deepEqual(snap.nodes[0].sources, [{ materialId: mat, from: 70, through: 75 }]);
+  const supRow = snap.blocks.find((b) => b.id === sup)!;
+  assert.equal(supRow.kind, "supplement");
+  assert.equal(supRow.anchor_block_id, item);
+  assert.deepEqual(supRow.note, { style: "explain", lectureDate: "2026-11-04" });
+  const edited = snap.revisions.find((r) => r.block_id === item)!;
+  assert.equal(edited.markdown, "▸ 인지질 이중층 (고침)");
+  assert.deepEqual(edited.sources, [{ materialId: mat, from: 72, through: 73 }]);
+  assert.deepEqual(snap.quizzes[0].block_ids, [item]);
+  assert.equal((snap.quizzes[0].choices as unknown as { reviewBlockId: string }[])[1].reviewBlockId, item);
+});
+
+test("내 문제: get_snapshot은 공식 + 공유된 것 + 내가 만든 것만 보여 준다", async () => {
+  const F = "22222222-2222-2222-2222-222222222222"; // 친구
+  await db.exec(`insert into auth.users (id, email, raw_user_meta_data) values ('${F}', 'f@a.a', '{"name":"친구"}')`);
+  const sid = (await db.query<{ id: string }>(`insert into public.subjects (owner_id, name) values ('${U}', '내 문제 시험') returning id`)).rows[0].id;
+  const unit = id(101);
+  await db.exec(`insert into public.nodes (id, subject_id, parent_id, position, kind, label) values ('${unit}', '${sid}', null, 'a0', 'unit', '1.1')`);
+  const add = (n: number, author: string | null, share: string) => db.exec(
+    `insert into public.quizzes (id, subject_id, node_id, format, source, question, choices, answer_index, content_hash, author_id, share)
+     values ('${id(n)}', '${sid}', '${unit}', 'ox', 'ai', 'q${n}', '[]', 0, 'h', ${author ? `'${author}'` : "null"}, '${share}')`);
+  await add(201, null, "shared"); // 공식
+  await add(202, F, "private"); // 친구 것, 나만
+  await add(203, F, "shared"); // 친구 것, 공유 승인됨
+  await add(204, U, "requested"); // 관리자 본인이 만든 것
+  const seen = async (who: string) => {
+    await db.exec(`select set_config('request.jwt.claim.sub', '${who}', false)`);
+    const s = (await db.query<{ s: { quizzes: { question: string }[] } }>(`select public.get_snapshot($1) as s`, [sid])).rows[0].s;
+    return s.quizzes.map((q) => q.question).sort();
+  };
+  assert.deepEqual(await seen(F), ["q201", "q202", "q203"]);
+  assert.deepEqual(await seen(U), ["q201", "q203", "q204"]);
+  await db.exec(`select set_config('request.jwt.claim.sub', '${U}', false)`);
+});
+
+test("풀이 기록: 예전 줄은 solve_id = 자기 id·peeked false, 새 줄은 solve_id로 묶이고 get_snapshot에 함께 온다", async () => {
+  const legacy = (await db.query<{ solve_id: string; peeked: boolean }>(`select solve_id, peeked from public.quiz_attempts where id = $1`, [LEGACY_ATTEMPT])).rows[0];
+  assert.deepEqual(legacy, { solve_id: LEGACY_ATTEMPT, peeked: false });
+
+  const sid = (await db.query<{ id: string }>(`insert into public.subjects (owner_id, name) values ('${U}', '풀이 기록') returning id`)).rows[0].id;
+  const [unit, quiz, solve] = [301, 302, 303].map(id);
+  await db.exec(`insert into public.nodes (id, subject_id, parent_id, position, kind, label) values ('${unit}', '${sid}', null, 'a0', 'unit', '1.1')`);
+  await db.exec(`insert into public.quizzes (id, subject_id, node_id, format, source, question, choices, answer_index, content_hash)
+    values ('${quiz}', '${sid}', '${unit}', 'mc3', 'ai', 'q', '[]', 0, 'h')`);
+  // 한 풀이: 컨닝 뒤 틀림 → 다시 골라 맞힘
+  await db.exec(`insert into public.quiz_attempts (user_id, quiz_id, solve_id, selected_choice, is_correct, peeked, content_hash, at)
+    values ('${U}', '${quiz}', '${solve}', 2, false, true, 'h', '2026-11-15T10:00:00Z'),
+           ('${U}', '${quiz}', '${solve}', 0, true, true, 'h', '2026-11-15T10:00:05Z')`);
+  // solve_id 없이 넣는 예전 서버 — 자기 id로 채워진다
+  const old = (await db.query<{ id: string; solve_id: string; peeked: boolean }>(
+    `insert into public.quiz_attempts (user_id, quiz_id, selected_choice, is_correct, content_hash) values ('${U}', '${quiz}', 0, true, 'h') returning id, solve_id, peeked`)).rows[0];
+  assert.equal(old.solve_id, old.id);
+  assert.equal(old.peeked, false);
+
+  const snap = (await db.query<{ s: { attempts: { solve_id: string; peeked: boolean; is_correct: boolean }[] } }>(`select public.get_snapshot($1) as s`, [sid])).rows[0].s;
+  assert.equal(snap.attempts.length, 3);
+  assert.deepEqual(snap.attempts.filter((a) => a.solve_id === solve).map((a) => [a.solve_id, a.peeked, a.is_correct]), [[solve, true, false], [solve, true, true]]);
+});
+
+test("🪄 v2: 열람 승인된 친구는 자기 과목에 apply_plan을 하고, 승인 없거나 남의 과목이면 막힌다", async () => {
+  const FR = "44444444-4444-4444-4444-444444444444";
+  await db.exec(`insert into auth.users (id, email, raw_user_meta_data) values ('${FR}', 'fr@a.a', '{"name":"반영친구"}')`);
+  const sid = (await db.query<{ id: string }>(`insert into public.subjects (owner_id, name) values ('${FR}', '친구 과목') returning id`)).rows[0].id;
+  const plan = (s: string, j: string, u: string) => JSON.stringify({ job: { id: j, subject_id: s, request_id: `fr-${j}`, action: "APPLY_TEXT", payload: {}, created_ids: {} }, nodes: [{ id: u, subject_id: s, parent_id: null, position: "a0", kind: "chapter", label: "1장" }] });
+  const as = (who: string) => db.exec(`select set_config('request.jwt.claim.sub', '${who}', false)`);
+  try {
+    await as(FR);
+    // 승인 전: 자기 과목이어도 못 쓴다
+    await assert.rejects(db.query(`select public.apply_plan($1::jsonb)`, [plan(sid, id(701), id(702))]));
+    await db.exec(`insert into public.access_grants (user_id, granted_by) values ('${FR}', '${U}')`);
+    await db.query(`select public.apply_plan($1::jsonb)`, [plan(sid, id(703), id(704))]);
+    const n = (await db.query<{ c: number }>(`select count(*)::int as c from public.nodes where subject_id = $1`, [sid])).rows[0].c;
+    assert.equal(n, 1);
+    // 관리자 과목에는 친구가 못 쓴다
+    const adminSid = (await db.query<{ id: string }>(`select id from public.subjects where owner_id = '${U}' limit 1`)).rows[0].id;
+    await assert.rejects(db.query(`select public.apply_plan($1::jsonb)`, [plan(adminSid, id(705), id(706))]));
+    // 관리자도 친구 과목에는 못 쓴다
+    await as(U);
+    await assert.rejects(db.query(`select public.apply_plan($1::jsonb)`, [plan(sid, id(707), id(708))]));
+    const row = (await db.query<{ publish_locked: boolean }>(`select publish_locked from public.subjects where id = $1`, [sid])).rows[0];
+    assert.equal(row.publish_locked, false);
+  } finally {
+    await as(U);
+  }
+});
+
+test("포스트잇: 글이나 그림 중 하나는 있어야 저장된다 (그림만 붙인 포스트잇)", async () => {
+  const sid = (await db.query<{ id: string }>(`insert into public.subjects (owner_id, name) values ('${U}', '포스트잇 그림') returning id`)).rows[0].id;
+  const insert = (markdown: string, media: string[]) =>
+    db.query(`insert into public.user_notes (user_id, subject_id, markdown, media_paths) values ($1, $2, $3, $4)`, [U, sid, markdown, media]);
+  await insert("", [`${sid}/notes/${U}/a`]);
+  await insert("글만", []);
+  await assert.rejects(insert("", []));
+  await assert.rejects(insert("x".repeat(20001), []));
+});
+
+test("▶ 이어서(quiz_resume): 유형마다 한 줄, 브라우저 역할은 표에 못 닿고, 정책도 본인 행만 보인다", async () => {
+  const sid = (await db.query<{ id: string }>(`insert into public.subjects (owner_id, name) values ('${U}', '이어서') returning id`)).rows[0].id;
+  const put = (user: string, format: string, run: object | null) =>
+    db.query(`insert into public.quiz_resume (user_id, subject_id, format, pick, run, run_at) values ($1, $2, $3, '{"scopeIds":[]}', $4, now())`, [user, sid, format, run === null ? null : JSON.stringify(run)]);
+  await put(U, "ox", { order: [id(1)], quizId: id(1) });
+  await put(L, "ox", { order: [id(2)], quizId: id(2) });
+  await put(L, "mc3", null);
+  await assert.rejects(put(U, "ox", null)); // 같은 사람 · 과목 · 유형은 한 줄
+  await assert.rejects(put(U, "short", null)); // 유형은 ox · mc3 · mc5만
+  await assert.rejects(db.query(`insert into public.quiz_resume (user_id, subject_id, format, run) values ($1, $2, 'mc5', '[1]')`, [U, sid])); // 객체만
+  // 1) 브라우저 역할(authenticated)은 권한이 없다 — 표는 서버(service_role)만 읽고 쓴다
+  await db.exec(`set role authenticated`);
+  try {
+    await assert.rejects(db.query(`select * from public.quiz_resume`), /permission denied/);
+  } finally {
+    await db.exec(`reset role`);
+  }
+  // 2) 누가 나중에 읽기 권한을 잘못 열어도 정책이 본인 행만 보여 준다
+  await db.exec(`begin`);
+  try {
+    await db.exec(`grant usage on schema auth to authenticated; grant select on public.quiz_resume to authenticated;`);
+    await db.exec(`select set_config('request.jwt.claim.sub', '${L}', true); set local role authenticated;`);
+    const rows = (await db.query<{ user_id: string; format: string }>(`select user_id, format from public.quiz_resume order by format`)).rows;
+    assert.deepEqual(rows.map((r) => [r.user_id, r.format]), [[L, "mc3"], [L, "ox"]]);
+  } finally {
+    await db.exec(`rollback`);
+  }
+  // 과목을 지우면 이어서도 같이 지워진다
+  await db.query(`delete from public.subjects where id = $1`, [sid]);
+  assert.equal((await db.query(`select 1 from public.quiz_resume where subject_id = $1`, [sid])).rows.length, 0);
+});
+
+test("✏️ 내 버전: 저장할 때마다 쌓이고, 원래 글로 돌려도 남고, 같은 글은 또 안 쌓이고, 본인만 본다", async () => {
+  const texts = async (user: string) => (await db.query<{ text: string }>(`select text from public.user_text_edit_versions where user_id = $1 and block_id = $2 order by created_at desc`, [user, OLD_BLOCK])).rows.map((r) => r.text);
+  // 옮기기: 주인이 덮어쓴 예전 공식 글과 이미 고쳐 둔 이름이 첫 버전 (지금 공식 글은 '원래 글'이라 안 옮긴다)
+  assert.deepEqual(await texts(L), ["예전 공식"]);
+  const label = await db.query<{ text: string }>(`select text from public.user_text_edit_versions where node_id = $1`, [LEGACY_UNIT]);
+  assert.deepEqual(label.rows.map((r) => r.text), ["내 이름"]);
+
+  await db.query(`insert into public.user_text_edits (user_id, subject_id, block_id, text) values ($1, $2, $3, 'A')`, [U, LEGACY_SUBJECT, OLD_BLOCK]);
+  const set = (text: string) => db.query(`update public.user_text_edits set text = $3 where user_id = $1 and block_id = $2`, [U, OLD_BLOCK, text]);
+  await set("B");
+  await set("B");
+  assert.deepEqual(await texts(U), ["B", "A"]);
+  // 원래 글로 = 내 것을 지움. 버전은 남고, 다시 꺼내 저장해도 같은 글이 겹치지 않는다
+  await db.query(`delete from public.user_text_edits where user_id = $1 and block_id = $2`, [U, OLD_BLOCK]);
+  assert.deepEqual(await texts(U), ["B", "A"]);
+  await db.query(`insert into public.user_text_edits (user_id, subject_id, block_id, text) values ($1, $2, $3, 'B')`, [U, LEGACY_SUBJECT, OLD_BLOCK]);
+  await set("A");
+  assert.deepEqual(await texts(U), ["A", "B", "A"]);
+  assert.deepEqual(await texts(L), ["예전 공식"]); // 남의 버전은 그대로
+  // 공식 글은 그대로
+  assert.equal((await db.query<{ markdown: string }>(`select r.markdown from public.content_blocks b join public.block_revisions r on r.id = b.current_revision_id where b.id = $1`, [OLD_BLOCK])).rows[0].markdown, "지금 공식");
+  // 한 자리에 최근 100개만
+  for (let i = 0; i < 101; i++) await set(`글 ${i}`);
+  const many = await texts(U);
+  assert.equal(many.length, 100);
+  assert.equal(many[0], "글 100");
+
+  await db.exec(`set role authenticated`);
+  try {
+    await assert.rejects(db.query(`select * from public.user_text_edit_versions`), /permission denied/);
+  } finally {
+    await db.exec(`reset role`);
+  }
+  await db.exec(`begin`);
+  try {
+    await db.exec(`grant usage on schema auth to authenticated; grant select on public.user_text_edit_versions to authenticated;`);
+    await db.exec(`select set_config('request.jwt.claim.sub', '${L}', true); set local role authenticated;`);
+    const rows = (await db.query<{ user_id: string }>(`select distinct user_id from public.user_text_edit_versions`)).rows;
+    assert.deepEqual(rows.map((r) => r.user_id), [L]);
+  } finally {
+    await db.exec(`rollback`);
+  }
+});
+
+test("연습장: 예전 메모가 첫 장이 되고, 예전 화면의 저장도 그 장에 담기고, 별표는 지운 장을 되살리지 않고, 본인 것만 스냅숏에 온다", async () => {
+  const texts = async () => (await db.query<{ text: string }>(`select text from public.quiz_memos where user_id = $1 order by created_at`, [L])).rows.map((r) => r.text);
+  assert.deepEqual(await texts(), ["예전 메모"]);
+  await db.query(`update public.quiz_user_state set feedback_memo = '고친 메모' where user_id = $1 and quiz_id = $2`, [L, LEGACY_QUIZ]);
+  assert.deepEqual(await texts(), ["고친 메모"]);
+  await db.query(`insert into public.quiz_memos (user_id, quiz_id, text) values ($1, $2, '새 장')`, [L, LEGACY_QUIZ]);
+  await db.query(`delete from public.quiz_memos where user_id = $1 and text = '고친 메모'`, [L]);
+  await db.query(`update public.quiz_user_state set bookmarked = true, feedback_memo = feedback_memo where user_id = $1`, [L]);
+  assert.deepEqual(await texts(), ["새 장"]);
+  const memosOf = async (who: string) => {
+    await db.query(`select set_config('request.jwt.claim.sub', $1, false)`, [who]);
+    const row = (await db.query<{ s: { quiz_memos: { text: string }[]; quiz_states: unknown[]; lectures: unknown[] } }>(`select public.get_snapshot($1) as s`, [LEGACY_SUBJECT])).rows[0];
+    return row.s.quiz_memos.map((m) => m.text);
+  };
+  try {
+    assert.deepEqual(await memosOf(L), ["새 장"]);
+    assert.deepEqual(await memosOf(U), []);
+  } finally {
+    await memosOf(U);
+  }
+  await db.exec(`set role authenticated`);
+  try {
+    await assert.rejects(db.query(`select * from public.quiz_memos`), /permission denied/);
+  } finally {
+    await db.exec(`reset role`);
+  }
+});

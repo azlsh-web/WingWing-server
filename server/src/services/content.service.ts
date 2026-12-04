@@ -1,0 +1,242 @@
+/**
+ * 과목 주인의 콘텐츠 쓰기 — 과목·시험·달력·목차·블록·문제·수업 기록·🪄 반영. 주인은 관리자 또는 만들기 승인된 친구(🪄 v2).
+ * 순서는 늘 같다: requireApproved(라우트) → "내 과목인가"(access.service) → DB. 주인·과목 칸은 서버가 채운다.
+ * 여러 행을 한 번에 바꾸는 일은 원래 DB 함수를 "그 관리자로"(run_as_user) 부른다 — 함수 안의 auth.uid()·주인 확인이 그대로 걸린다.
+ */
+import { BUCKET, getSupabase, throwDatabaseError } from "../config/supabase";
+import type { AppUser } from "../types/auth.types";
+import type { Row } from "../types/database.types";
+import HttpError from "../utils/httpError";
+import { columns, objectBody, oneOf, rawText, stringList, textField, uuid, uuidList } from "../utils/input";
+import { clearSubjectAccess, loadSubject, requireOwn, requireOwnRow, type SubjectAccess } from "./access.service";
+
+function first(rows: unknown, what: string): Row {
+  const row = (rows as Row[] | null)?.[0];
+  if (!row) throw new HttpError(404, `${what} not found`);
+  return row;
+}
+
+/** DB 함수를 그 사용자로 (supabase/migrations/20261112020000_server_run_as.sql) */
+export async function runAs(user: AppUser, fn: string, args: Row): Promise<unknown> {
+  const { data, error } = await getSupabase().rpc("run_as_user", { p_user_id: user.id, p_fn: fn, p_args: args });
+  if (error) throwDatabaseError(error);
+  return data;
+}
+
+async function removeFiles(paths: string[]) {
+  const files = paths.filter((p) => p && !p.startsWith("data:"));
+  if (!files.length) return;
+  const { error } = await getSupabase().storage.from(BUCKET).remove(files);
+  if (error) console.error("[Storage] 파일 지우기 실패", error.message); // 행은 이미 지웠다 — 고아 파일은 남아도 된다
+}
+
+// ── 과목
+export async function createSubject(body: unknown, user: AppUser) {
+  const { exams, ...rest } = columns(body);
+  const db = getSupabase();
+  const { data, error } = await db.from("subjects").insert({ ...rest, owner_id: user.id }).select("*");
+  if (error) throwDatabaseError(error);
+  const subject = first(data, "Subject");
+  const examRows = exams === undefined ? [] : Array.isArray(exams) ? exams : [];
+  if (examRows.length) {
+    const result = await db.from("exams").insert(examRows.map((e) => ({ ...columns(e), subject_id: subject.id })));
+    if (result.error) throwDatabaseError(result.error);
+  }
+  return subject;
+}
+/** 🛠 개발자: 모든 과목과 주인 (비공개 포함) — 누가 어떤 과목을 갖고 있는지 보기. 내용은 주지 않는다 */
+export async function listAllSubjects() {
+  const db = getSupabase();
+  const { data, error } = await db.from("subjects").select("id, name, owner_id, published, publish_locked, created_at").order("created_at");
+  if (error) throwDatabaseError(error);
+  const quizzes = await db.from("quizzes").select("subject_id").eq("retired", false);
+  if (quizzes.error) throwDatabaseError(quizzes.error);
+  const count = new Map<string, number>();
+  for (const q of (quizzes.data ?? []) as Row[]) count.set(String(q.subject_id), (count.get(String(q.subject_id)) ?? 0) + 1);
+  return ((data ?? []) as Row[]).map((s) => ({ id: s.id, name: s.name, ownerId: s.owner_id, published: s.published === true, publishLocked: s.publish_locked === true, createdAt: s.created_at, quizCount: count.get(String(s.id)) ?? 0 }));
+}
+export async function updateSubject(id: string, body: unknown, user: AppUser) {
+  const subjectId = uuid(id, "과목 ID");
+  const found = await loadSubject(subjectId);
+  // 관리자는 남의 과목(친구 과목)의 공개만 내리거나(잠금) 잠금을 푼다 — 내용·정보는 못 고친다
+  if (found && found.owner_id !== user.id && user.userType === "admin") return moderateSubject(found, body);
+  const subject = await requireOwn(user, subjectId);
+  const patch = columns(body);
+  if (patch.published === true && subject.publish_locked) throw new HttpError(403, "관리자가 공개를 내린 과목이에요. 관리자에게 물어봐 주세요.");
+  const { data, error } = await getSupabase().from("subjects").update(patch).eq("id", subject.id).select("*");
+  clearSubjectAccess(subject.id); // 공개·잠금이 바뀌었을 수 있다 → 읽기 권한을 바로 다시 본다
+  if (error) throwDatabaseError(error);
+  return first(data, "Subject");
+}
+/** 관리자 → 남의 과목: {published: false} = 내리고 잠금, {publish_locked: false} = 잠금만 풀기(공개는 주인이 다시 켠다) */
+async function moderateSubject(subject: SubjectAccess, body: unknown) {
+  const input = objectBody(body);
+  const keys = Object.keys(input);
+  let patch: Row;
+  if (keys.length === 1 && input.published === false) patch = { published: false, publish_locked: true };
+  else if (keys.length === 1 && input.publish_locked === false) patch = { publish_locked: false };
+  else throw new HttpError(403, "남의 과목은 공개 내리기·잠금 풀기만 할 수 있어요.");
+  const { data, error } = await getSupabase().from("subjects").update(patch).eq("id", subject.id).select("*");
+  clearSubjectAccess(subject.id); // 공개·잠금이 바뀌었을 수 있다 → 읽기 권한을 바로 다시 본다
+  if (error) throwDatabaseError(error);
+  return first(data, "Subject");
+}
+export async function deleteSubject(id: string, user: AppUser) {
+  const subject = await requireOwn(user, uuid(id, "과목 ID"));
+  const db = getSupabase();
+  const assets = await db.from("assets").select("storage_path").eq("subject_id", subject.id);
+  if (assets.error) throwDatabaseError(assets.error);
+  const { error } = await db.from("subjects").delete().eq("id", subject.id);
+  clearSubjectAccess(subject.id);
+  if (error) throwDatabaseError(error);
+  await removeFiles(((assets.data ?? []) as Row[]).map((a) => String(a.storage_path ?? "")));
+}
+export async function reorderSubjects(body: unknown, user: AppUser) {
+  const ids = uuidList(objectBody(body).ids, "ids", 200);
+  for (const id of ids) await requireOwn(user, id);
+  const db = getSupabase();
+  for (const [i, id] of ids.entries()) {
+    const { error } = await db.from("subjects").update({ sort_order: i }).eq("id", id);
+    if (error) throwDatabaseError(error);
+  }
+}
+
+// ── 시험 · 달력 · 수업 기록 — 과목에 달린 행 하나 (id가 있으면 고치기)
+const CHILD_TABLES = { exams: "exams", "class-events": "class_events", lectures: "lecture_sessions" } as const;
+export type ChildKind = keyof typeof CHILD_TABLES;
+
+export async function saveChild(kind: ChildKind, subjectId: string, body: unknown, user: AppUser) {
+  const table = CHILD_TABLES[kind];
+  const subject = await requireOwn(user, uuid(subjectId, "과목 ID"));
+  const input = objectBody(body);
+  const row = columns(input);
+  const db = getSupabase();
+  if (input.id !== undefined) {
+    const id = uuid(input.id, "ID");
+    if ((await requireOwnRow(user, table, id)) !== subject.id) throw new HttpError(400, "다른 과목의 항목입니다.");
+    const { data, error } = await db.from(table).update(row).eq("id", id).select("*");
+    if (error) throwDatabaseError(error);
+    return { created: false, row: first(data, table) };
+  }
+  const { data, error } = await db.from(table).insert({ ...row, subject_id: subject.id }).select("*");
+  if (error) throwDatabaseError(error);
+  return { created: true, row: first(data, table) };
+}
+export async function deleteChild(kind: ChildKind, id: string, user: AppUser) {
+  const table = CHILD_TABLES[kind];
+  const rowId = uuid(id, "ID");
+  await requireOwnRow(user, table, rowId);
+  const { error } = await getSupabase().from(table).delete().eq("id", rowId);
+  if (error) throwDatabaseError(error);
+}
+
+// ── 목차
+export async function renameNode(id: string, body: unknown, user: AppUser) {
+  const nodeId = uuid(id, "목차 ID");
+  await requireOwnRow(user, "nodes", nodeId);
+  const label = textField(objectBody(body).label, "label", true, 300);
+  const { error } = await getSupabase().from("nodes").update({ label }).eq("id", nodeId);
+  if (error) throwDatabaseError(error);
+}
+/** 순서 키: fractional-indexing의 정수 키(a0…az, b00…)라 브라우저의 positionBetween이 그대로 이어 쓸 수 있다 */
+const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+export function orderKey(i: number): string {
+  if (i < 62) return `a${DIGITS[i]}`;
+  if (i < 62 * 62) return `b${DIGITS[Math.floor(i / 62)]}${DIGITS[i % 62]}`;
+  throw new HttpError(400, "한 단계에 목차가 너무 많습니다.");
+}
+/**
+ * 목차 순서 바꾸기: 같은 부모 아래 형제들의 새 순서를 통째로 받는다(홈의 과목 순서와 같은 방식).
+ * 형제 목록이 하나라도 다르면(다른 창에서 바뀜·남의 노드) 400 — 일부만 받아 섞이지 않게.
+ */
+export async function reorderNodes(subjectId: string, body: unknown, user: AppUser) {
+  const subject = await requireOwn(user, uuid(subjectId, "과목 ID"));
+  const input = objectBody(body);
+  const parentId = input.parent_id == null ? null : uuid(input.parent_id, "부모 ID");
+  const ids = uuidList(input.ids, "ids", 500);
+  const db = getSupabase();
+  let query = db.from("nodes").select("id").eq("subject_id", subject.id);
+  query = parentId ? query.eq("parent_id", parentId) : query.is("parent_id", null);
+  const { data, error } = await query;
+  if (error) throwDatabaseError(error);
+  const siblings = new Set(((data ?? []) as { id: string }[]).map((r) => r.id));
+  if (ids.length !== siblings.size || new Set(ids).size !== ids.length || ids.some((id) => !siblings.has(id)))
+    throw new HttpError(400, "목차가 그사이 바뀌었어요. 새로 고친 뒤 다시 옮겨 주세요.");
+  for (const [i, id] of ids.entries()) {
+    const { error: e } = await db.from("nodes").update({ position: orderKey(i) }).eq("id", id).eq("subject_id", subject.id);
+    if (e) throwDatabaseError(e);
+  }
+}
+/** 아래 노드·블록까지. 기록이 달린 문제는 지우지 않고 retired (delete_node) */
+export async function deleteNode(id: string, user: AppUser) {
+  const nodeId = uuid(id, "목차 ID");
+  await requireOwnRow(user, "nodes", nodeId);
+  await runAs(user, "delete_node", { p_node_id: nodeId });
+}
+
+// ── 블록: 직접 고치기·되돌리기(리비전), 버전 기록, 포스트잇, 지우기
+export async function listRevisions(blockId: string, user: AppUser) {
+  const id = uuid(blockId, "블록 ID");
+  await requireOwnRow(user, "content_blocks", id);
+  const { data, error } = await getSupabase().from("block_revisions").select("*").eq("block_id", id).order("created_at", { ascending: false });
+  if (error) throwDatabaseError(error);
+  return (data ?? []) as Row[];
+}
+export async function saveRevision(blockId: string, body: unknown, user: AppUser) {
+  const id = uuid(blockId, "블록 ID");
+  await requireOwnRow(user, "content_blocks", id);
+  const input = objectBody(body);
+  return runAs(user, "save_revision", {
+    p_block_id: id,
+    p_markdown: rawText(input.markdown, "markdown", 200_000),
+    p_media_keys: stringList(input.media_keys, "media_keys"),
+    p_source: oneOf(input.source, "source", ["user-edit", "restore"] as const),
+    p_base_revision_id: uuid(input.base_revision_id, "기준 버전 ID"),
+  });
+}
+export async function createPostit(nodeId: string, body: unknown, user: AppUser) {
+  const id = uuid(nodeId, "목차 ID");
+  await requireOwnRow(user, "nodes", id);
+  const input = objectBody(body);
+  return runAs(user, "create_postit", {
+    p_node_id: id,
+    p_markdown: rawText(input.markdown, "markdown", 200_000),
+    p_media_keys: stringList(input.media_keys, "media_keys"),
+  });
+}
+export async function deleteBlock(blockId: string, user: AppUser) {
+  const id = uuid(blockId, "블록 ID");
+  await requireOwnRow(user, "content_blocks", id);
+  const { error } = await getSupabase().from("content_blocks").delete().eq("id", id);
+  if (error) throwDatabaseError(error);
+}
+
+// ── 문제: 지우는 대신 retired (기록이 달린 문제는 지우지 않는다)
+export async function retireQuiz(quizId: string, user: AppUser) {
+  const id = uuid(quizId, "문제 ID");
+  await requireOwnRow(user, "quizzes", id);
+  const { error } = await getSupabase().from("quizzes").update({ retired: true }).eq("id", id);
+  if (error) throwDatabaseError(error);
+}
+
+// ── 🪄 반영 · 되돌리기 · 기록
+/** ApplyPlan 모양은 src/core(planApply)와 apply_plan DB 함수가 정한다. 서버는 과목 주인만 확인하고 그대로 넘긴다 */
+export async function applyPlan(subjectId: string, body: unknown, user: AppUser) {
+  const subject = await requireOwn(user, uuid(subjectId, "과목 ID"));
+  const p = objectBody(objectBody(body).p);
+  const job = objectBody(p.job);
+  if (job.subject_id !== subject.id) throw new HttpError(400, "다른 과목의 반영 계획입니다.");
+  return runAs(user, "apply_plan", { p });
+}
+export async function undoApplyJob(jobId: string, user: AppUser) {
+  const id = uuid(jobId, "반영 ID");
+  await requireOwnRow(user, "ai_apply_jobs", id);
+  const paths = ((await runAs(user, "undo_apply_job", { p_job_id: id })) as string[] | null) ?? [];
+  await removeFiles(paths); // 그 반영이 만든 그림 파일. 빈 그림 자리는 파일이 없다
+}
+export async function listApplyJobs(subjectId: string, user: AppUser) {
+  const subject = await requireOwn(user, uuid(subjectId, "과목 ID"));
+  const { data, error } = await getSupabase().from("ai_apply_jobs").select("*").eq("subject_id", subject.id).order("applied_at", { ascending: false });
+  if (error) throwDatabaseError(error);
+  return (data ?? []) as Row[];
+}

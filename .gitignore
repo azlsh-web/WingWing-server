@@ -1,0 +1,47 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.local
+.DS_Store
+
+# 실제 강의 자료 (저작권). 저장소에 올리지 않는다
+samples/
+
+# Supabase 로컬
+supabase/.temp/
+supabase/.branches/
+
+.vercel
+.env*
+
+# 과목 원본 자료 (저작권·용량). 저장소에 올리지 않는다 — 원본은 Supabase가 보관, 필요하면 npm run workflow -- pull <과목>
+# 과목/<이름>/Work(만든 결과·맡김 기록·평가표)는 올린다. 보낸것.zip은 보낸것/에서 다시 만들 수 있어 뺀다
+**/BaseData/
+/과목/*/Work/**/*.zip
+# 맡김 폴더의 교재 쪽 그림·PDF(저작권·용량) — 글(md·json)만 올린다
+/과목/*/Work/맡김/**/*.pdf
+/과목/*/Work/맡김/**/*.png
+/과목/*/Work/맡김/**/*.jpg
+/과목/*/Work/맡김/**/*.jpeg
+
+# Playwright 결과
+test-results/
+playwright-report/
+
+# 비밀값·인증서·키 파일 (실수로 올라가는 것을 막는 보험)
+# .env 외에 키를 담기 쉬운 파일 이름들. 진짜 값은 로컬 .env.local이나 배포 서비스(Vercel·Render) 화면에만 둔다
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+service-account*.json
+*credentials*.json
+*-key.json
+.dev.vars
+supabase/.env
+supabase/.env.*
+.claude/settings.local.json
+*.log

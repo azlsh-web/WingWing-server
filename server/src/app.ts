@@ -1,0 +1,75 @@
+import express, { type Express } from "express";
+import cors from "cors";
+import createAuthRouter from "./routes/auth.routes";
+import usersRouter from "./routes/users.routes";
+import accessRequestsRouter from "./routes/access-requests.routes";
+import subjectsRouter from "./routes/subjects.routes";
+import { attemptsRouter, marksRouter, myQuizzesRouter, notesRouter, quizMemosRouter, quizStatesRouter } from "./routes/records.routes";
+import adminRouter from "./routes/admin.routes";
+import notFound from "./middleware/notFound.middleware";
+import errorHandler from "./middleware/error.middleware";
+import { byIp, rateLimit, securityHeaders } from "./middleware/security.middleware";
+
+export default function createApp(): Express {
+  const app = express();
+  // Render는 프록시 하나 뒤에서 돈다 — 이게 있어야 req.ip가 학생 IP (속도 제한이 프록시 IP 하나로 뭉치지 않게)
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+  app.use(securityHeaders());
+  const origins = (process.env.CLIENT_URL ?? "http://127.0.0.1:5173")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  app.use(
+    cors({
+      origin: origins,
+      allowedHeaders: ["Content-Type", "Authorization"],
+      exposedHeaders: ["Server-Timing"],
+      credentials: false,
+      // 다른 주소(Vercel → Render)라 요청마다 브라우저가 OPTIONS 확인을 먼저 보낸다. 2시간 기억하게 해 왕복 하나를 던다 (2026-12-01)
+      maxAge: 7200,
+    }),
+  );
+  // 다른 주소(Vercel)의 화면에서도 개발자 도구가 Server-Timing을 보여 주게
+  app.use((_req, res, next) => {
+    res.setHeader("Timing-Allow-Origin", origins.join(", "));
+    // 요청 하나를 서버가 처리한 전체 시간 (auth는 그중 로그인 확인). 느린 곳이 서버인지 네트워크인지 가른다
+    const started = performance.now();
+    const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => typeof res;
+    res.writeHead = ((...args: unknown[]) => {
+      const prev = res.getHeader("Server-Timing");
+      const total = `app;dur=${(performance.now() - started).toFixed(1)}`;
+      res.setHeader("Server-Timing", prev ? `${String(prev)}, ${total}` : total);
+      return writeHead(...args);
+    }) as typeof res.writeHead;
+    next();
+  });
+  app.get("/health", (_req, res) => {
+    res.json({ status: "ok" });
+  });
+  // 한 사용자가 1분에 600번을 넘기면 429 (화면의 자동 저장·접속 표시를 넉넉히 허용하는 값)
+  app.use("/api", rateLimit({ max: 600, windowMs: 60_000 }));
+  // IP마다도 센다: 가짜 토큰을 바꿔 가며 보내면 위 제한을 피할 수 있어서. 강의실 와이파이는 IP를 같이 쓰므로 더 넉넉하게
+  app.use("/api", rateLimit({ max: 1500, windowMs: 60_000, key: byIp }));
+  // 민감한 경로는 routes에서 limits.upload·limits.request를 더 붙인다
+  // 본문은 속도 제한을 통과한 요청만 읽는다 (막힐 요청의 25mb를 굳이 읽지 않게)
+  // 본문 크기: 🪄 반영 계획(apply_plan)·교재 쪽 글자(materials.pages)가 오는 /api/admin만 25mb, 나머지는 5mb(내 문제 300개 한 번에 저장이 들어갈 만큼)
+  // (모든 경로를 25mb로 열어 두면 큰 요청 몇 번으로 무료 인스턴스 메모리가 찬다)
+  const bigJson = express.json({ limit: "25mb" });
+  const smallJson = express.json({ limit: "5mb" });
+  app.use((req, res, next) => (req.path.startsWith("/api/admin/") ? bigJson : smallJson)(req, res, next));
+  app.use("/api/auth", createAuthRouter());
+  app.use("/api/users", usersRouter);
+  app.use("/api/access-requests", accessRequestsRouter);
+  app.use("/api/subjects", subjectsRouter);
+  app.use("/api/attempts", attemptsRouter);
+  app.use("/api/quiz-states", quizStatesRouter);
+  app.use("/api/quiz-memos", quizMemosRouter);
+  app.use("/api/marks", marksRouter);
+  app.use("/api/notes", notesRouter);
+  app.use("/api/my-quizzes", myQuizzesRouter);
+  app.use("/api/admin", adminRouter);
+  app.use(notFound);
+  app.use(errorHandler);
+  return app;
+}
